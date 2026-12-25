@@ -8,7 +8,7 @@ on:
       - 'tests/jev_serveur.test.mjs'
       - '.github/workflows/qa-jev.yml'
   push:
-    branches: [main]
+    branches: [main, jev-integration-private-v1]
     paths:
       - 'serveur/worker.js'
       - 'serveur/wrangler.jsonc'
