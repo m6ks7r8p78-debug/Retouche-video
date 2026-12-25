@@ -4,6 +4,8 @@
   "main": "worker.js",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
+  // Jev reste désactivé tant que JEV_ENABLED n’est pas explicitement défini à "true".
+  "ai": { "binding": "AI" },
   "keep_vars": true,
   // Aucune base D1 dans le compte de déploiement : diagnostics indisponibles (503).
   // Réactiver DIAG uniquement avec l'identifiant vérifié d'une base de ce compte.

@@ -1,0 +1,33 @@
+name: QA Jev — intégration privée
+on:
+  pull_request:
+    paths:
+      - 'serveur/worker.js'
+      - 'serveur/wrangler.jsonc'
+      - 'serveur/JEV.md'
+      - 'tests/jev_serveur.test.mjs'
+      - '.github/workflows/qa-jev.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'serveur/worker.js'
+      - 'serveur/wrangler.jsonc'
+      - 'serveur/JEV.md'
+      - 'tests/jev_serveur.test.mjs'
+      - '.github/workflows/qa-jev.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Tester Jev sans appel facturé
+        run: node tests/jev_serveur.test.mjs
+      - name: Vérifier les routes et la configuration serveur existantes
+        run: node tests/serveur_deploiement.test.mjs

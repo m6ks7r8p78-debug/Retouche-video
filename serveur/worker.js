@@ -321,6 +321,7 @@ async function handle(req, env) {
       if (u.pathname === "/" || u.pathname === "/etat") return json({ ok: true, service: "retouche-serveur", version: VERSION });
       if (u.pathname === "/abo/verifier") return await aboVerifier(req, env);
       if (u.pathname === "/diag") return await diagRecevoir(req, env);
+      if (u.pathname === "/jev/evaluer") return await jevEvaluer(req, env);
       if (u.pathname === "/diag/export") return await diagExporter(req, env, u);
       if (u.pathname === "/video") return await video(u.searchParams.get("url") || "", { sd: u.searchParams.get("q") === "sd" });
       if (u.pathname === "/test") { // diagnostic lisible : ce que chaque méthode a obtenu (sans télécharger la vidéo)
@@ -423,4 +424,106 @@ async function diagExporter(req, env, u) {
     : db.prepare("SELECT id, recu, t, kind, ver, data FROM diag WHERE recu > ? ORDER BY recu LIMIT ?").bind(depuis, lim);
   const r = await q.all(), tot = await db.prepare("SELECT COUNT(*) AS n FROM diag").first();
   return json({ ok: true, total: tot && tot.n, lignes: (r.results || []).map(x => ({ ...x, data: JSON.parse(x.data) })) });
+}
+
+/* ---------- Jev : évaluation technique privée, désactivée par défaut ----------
+   Mesures numériques autorisées uniquement. Aucun média ni texte libre accepté.
+   Jev conseille ; il ne pilote jamais le moteur et ne déclenche aucune action. */
+const JEV_METRICS = Object.freeze({
+  sourceWidth: [1, 16384], sourceHeight: [1, 16384],
+  outputWidth: [1, 16384], outputHeight: [1, 16384],
+  frameCount: [1, 1000000], durationMs: [1, 86400000],
+  processingMsPerFrame: [0, 600000],
+  lpipsBefore: [0, 1], lpipsAfter: [0, 1],
+  flickerBefore: [0, 1], flickerAfter: [0, 1],
+  detailGain: [-1, 1],
+});
+const JEV_CHOICES = ["insufficient_data", "detail_gain_low", "temporal_instability", "processing_slow", "resolution_mismatch", "quality_candidate"];
+function jevSecretMatch(got, expected) {
+  if (typeof got !== "string" || typeof expected !== "string" || !expected) return false;
+  const a = new TextEncoder().encode(got), b = new TextEncoder().encode(expected);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a[i] || 0) ^ (b[i] || 0);
+  return diff === 0;
+}
+function jevNumber(x, min, max) { return typeof x === "number" && Number.isFinite(x) && x >= min && x <= max }
+function jevProbability(x) { return typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= 1 }
+async function jevEvaluer(req, env) {
+  if (req.method !== "POST") return fail("methode", "Méthode non permise.", 405);
+  if (env.JEV_ENABLED !== "true") return fail("jev_desactive", "L'évaluation Jev n'est pas activée sur ce serveur.", 503);
+  if (!env.AI || typeof env.AI.run !== "function") return fail("jev_indisponible", "Le service Jev n'est pas configuré.", 503);
+  if (!env.JEV_API_KEY) return fail("jev_indisponible", "L'accès privé Jev n'est pas configuré.", 503);
+  const auth = req.headers.get("authorization") || "";
+  if (!jevSecretMatch(auth, "Bearer " + env.JEV_API_KEY)) return fail("acces_refuse", "Accès réservé.", 401);
+  let raw;
+  try { raw = await req.text() } catch (e) { return fail("json", "Demande invalide.", 400) }
+  if (new TextEncoder().encode(raw).length > 16000) return fail("taille", "Mesures trop volumineuses.", 413);
+  let body; try { body = JSON.parse(raw) } catch (e) { return fail("json", "Demande invalide.", 400) }
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(k => k !== "metrics") ||
+      !body.metrics || typeof body.metrics !== "object" || Array.isArray(body.metrics)) {
+    return fail("format", "Seul l'objet metrics est accepté.", 400);
+  }
+  const metrics = {};
+  for (const [k, v] of Object.entries(body.metrics)) {
+    if (!Object.prototype.hasOwnProperty.call(JEV_METRICS, k)) return fail("mesure_refusee", "Mesure non autorisée : " + k.slice(0, 40), 400);
+    const [min, max] = JEV_METRICS[k];
+    if (!jevNumber(v, min, max)) return fail("mesure_invalide", "Valeur numérique invalide pour : " + k, 400);
+    metrics[k] = v;
+  }
+  if (!Object.keys(metrics).length) return fail("mesures_absentes", "Aucune mesure exploitable.", 400);
+  let result;
+  try {
+    result = await env.AI.run("typesafe/jev", {
+      state: { application: "RetoucheProAI", task: "video_restoration_quality_review", metrics },
+      questions: {
+        diagnostic: {
+          type: "choice",
+          instructions: "À partir exclusivement des mesures numériques fournies, quel diagnostic technique est le mieux étayé ? Si les données ne permettent pas de conclure, choisir insufficient_data. Ne déduis aucun fait absent des mesures.",
+          criteria: {
+            insufficient_data: "Mesures insuffisantes pour conclure de façon fiable",
+            detail_gain_low: "Gain de détails faible ou négatif",
+            temporal_instability: "Instabilité temporelle ou scintillement élevé",
+            processing_slow: "Temps de traitement excessif",
+            resolution_mismatch: "Dimensions de sortie incohérentes avec la cible déclarée",
+            quality_candidate: "Mesures compatibles avec un résultat prometteur, à confirmer visuellement",
+          },
+        },
+        priority: {
+          type: "score",
+          instructions: "Quel niveau de priorité donner à une vérification humaine du problème détecté ?",
+          criteria: ["Faible", "Modérée", "Élevée"],
+        },
+        manual_review: {
+          type: "noul",
+          instructions: "Une vérification humaine est-elle nécessaire avant toute décision technique ?",
+          criteria: { true: "Les mesures justifient une vérification humaine", false: "Les mesures sont suffisamment cohérentes pour un simple suivi, sans action automatique" },
+        },
+      },
+    });
+  } catch (e) {
+    return fail("jev_echec", "L'évaluation Jev est momentanément indisponible.", 502);
+  }
+  const a = result && result.answers;
+  if (!a || !a.diagnostic || !JEV_CHOICES.includes(a.diagnostic.choice) ||
+      !a.priority || !jevNumber(a.priority.score, 0, 2) ||
+      !a.manual_review || !jevProbability(a.manual_review.noul)) {
+    return fail("jev_reponse_invalide", "Réponse Jev non conforme : aucune décision n'a été appliquée.", 502);
+  }
+  const confidence = x => jevProbability(x) ? x : null;
+  const usage = result.usage && {
+    input_tokens: Number.isInteger(result.usage.input_tokens) && result.usage.input_tokens >= 0 ? result.usage.input_tokens : null,
+    output_tokens: Number.isInteger(result.usage.output_tokens) && result.usage.output_tokens >= 0 ? result.usage.output_tokens : null,
+  };
+  return json({
+    ok: true, model: "typesafe/jev",
+    evaluation: {
+      diagnostic: a.diagnostic.choice,
+      diagnostic_confidence: confidence(a.diagnostic.confidence),
+      priority: a.priority.score,
+      priority_confidence: confidence(a.priority.confidence),
+      manual_review_probability: a.manual_review.noul,
+    },
+    usage: usage || null,
+    automated_action: false,
+  });
 }
